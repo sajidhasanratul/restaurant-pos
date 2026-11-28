@@ -19,6 +19,7 @@
     savedBills: [],
     cachedTables: null,
     _gridDelegated: false,
+    mobileTab: 'menu',
 
     async render() {
       const mc = document.getElementById('main-content');
@@ -56,6 +57,7 @@
       this.rewardPointsUsed = 0;
       this.rewardPointsDiscount = 0;
       this._gridDelegated = false;
+      this.mobileTab = 'menu';
 
       // Preload payment methods
       await H.loadPaymentMethods();
@@ -89,7 +91,7 @@
       await this.loadCatalog();
 
       mc.innerHTML = `
-        <div class="clapos-container fade-in">
+        <div class="clapos-container mob-tab-menu fade-in" id="clapos-container">
           <!-- ── Top Header ── -->
           <div class="clapos-topbar">
             <div class="clapos-brand">
@@ -117,6 +119,16 @@
             </div>
           </div>
 
+          <!-- ── Mobile Tab Switcher (Visible <= 860px) ── -->
+          <div class="clapos-mobile-tabs" id="clapos-mobile-tabs">
+            <button type="button" class="clapos-mobile-tab active" data-mob-tab="menu">
+              🍽️ Menu
+            </button>
+            <button type="button" class="clapos-mobile-tab" data-mob-tab="cart">
+              🛒 Order (<span id="clapos-mob-cart-count">0</span>) • <span id="clapos-mob-cart-total">৳0.00</span>
+            </button>
+          </div>
+
           <!-- ── POS Body Layout (Category Rail + Products Grid + Order Details) ── -->
           <div class="clapos-body">
             <!-- 1. Left Vertical Category Rail -->
@@ -139,6 +151,9 @@
 
             <!-- 3. Right Order Details Sidebar -->
             <div class="clapos-order-panel">
+              <button type="button" class="clapos-mobile-back-menu" id="btn-mob-back-menu">
+                ← Back to Menu
+              </button>
               <!-- Quick Action 3 Buttons (Save Bill Removed) -->
               <div class="clapos-actions-grid">
                 <button class="clapos-action-btn" id="btn-order-customer" title="Customer Details (Optional)">
@@ -217,6 +232,17 @@
                 </button>
               </div>
             </div>
+          </div>
+
+          <!-- ── Mobile Sticky Bottom Cart Bar (Visible <= 860px in Menu tab) ── -->
+          <div class="clapos-mobile-bottom-bar" id="clapos-mobile-bottom-bar" style="display:none;">
+            <div class="clapos-mob-bar-info">
+              <span id="clapos-mob-bar-items">0 items</span>
+              <strong id="clapos-mob-bar-total">৳0.00</strong>
+            </div>
+            <button type="button" class="clapos-mob-bar-btn" id="btn-mob-view-order">
+              View Order &amp; Pay →
+            </button>
           </div>
         </div>
       `;
@@ -475,7 +501,8 @@
           image: prod.image || '',
           price: price,
           qty: 1,
-          total: price
+          total: price,
+          notes: ''
         });
       }
 
@@ -518,13 +545,28 @@
             <div class="clapos-cart-item-info">
               <div class="clapos-cart-item-name">${POS.Helpers.escapeHtml(item.productName)}</div>
               <div class="clapos-cart-item-unit">৳${item.price.toFixed(2)} × ${item.qty}</div>
+              ${item.notes ? `<div style="font-size:11px; color:#059669; font-weight:700; margin-top:2px;">📝 ${POS.Helpers.escapeHtml(item.notes)}</div>` : ''}
             </div>
-            <div class="clapos-cart-item-right">
+            <div class="clapos-cart-item-right" style="gap:6px;">
               <div class="clapos-cart-item-price">৳${item.total.toFixed(2)}</div>
+              <button type="button" class="btn-cart-note" data-id="${item.productId}" title="Add Kitchen Note" style="border:none; background:#F1F5F9; color:#475569; border-radius:6px; width:24px; height:24px; font-size:12px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center;">📝</button>
               <button class="clapos-cart-item-remove btn-cart-remove" data-id="${item.productId}" title="Remove">✕</button>
             </div>
           </div>
         `).join('');
+
+        listEl.querySelectorAll('.btn-cart-note').forEach(btn => {
+          btn.onclick = () => {
+            const pid = btn.dataset.id;
+            const item = this.cart.find(c => c.productId === pid);
+            if (!item) return;
+            const note = prompt(`Kitchen note for ${item.productName} (e.g. Less spicy, + Extra cheese):`, item.notes || '');
+            if (note !== null) {
+              item.notes = note.trim();
+              this.renderCart();
+            }
+          };
+        });
 
         listEl.querySelectorAll('.btn-cart-remove').forEach(btn => {
           btn.onclick = () => {
@@ -663,6 +705,35 @@
       }
 
       if (totalEl) totalEl.textContent = `৳${grandTotal.toFixed(2)}`;
+
+      // Sync mobile cart tab & sticky bottom bar
+      const totalQty = this.cart.reduce((sum, it) => sum + (parseInt(it.qty) || 0), 0);
+      const mobCnt = document.getElementById('clapos-mob-cart-count');
+      const mobTot = document.getElementById('clapos-mob-cart-total');
+      const mobBarItems = document.getElementById('clapos-mob-bar-items');
+      const mobBarTotal = document.getElementById('clapos-mob-bar-total');
+      const mobBar = document.getElementById('clapos-mobile-bottom-bar');
+      if (mobCnt) mobCnt.textContent = String(totalQty);
+      if (mobTot) mobTot.textContent = `৳${grandTotal.toFixed(2)}`;
+      if (mobBarItems) mobBarItems.textContent = `${totalQty} item${totalQty === 1 ? '' : 's'}`;
+      if (mobBarTotal) mobBarTotal.textContent = `৳${grandTotal.toFixed(2)}`;
+      if (mobBar) {
+        mobBar.dataset.hasItems = totalQty > 0 ? '1' : '0';
+      }
+    },
+
+    switchMobileTab(tab) {
+      this.mobileTab = tab === 'cart' ? 'cart' : 'menu';
+      const cont = document.getElementById('clapos-container');
+      if (cont) {
+        cont.classList.toggle('mob-tab-menu', this.mobileTab === 'menu');
+        cont.classList.toggle('mob-tab-cart', this.mobileTab === 'cart');
+      }
+      document.querySelectorAll('#clapos-mobile-tabs .clapos-mobile-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.mobTab === this.mobileTab);
+      });
+      const mc = document.getElementById('main-content');
+      if (mc) mc.scrollTop = 0;
     },
 
     bindEvents() {
@@ -739,6 +810,15 @@
       // Process Transaction checkout
       const processBtn = document.getElementById('btn-process-transaction');
       if (processBtn) processBtn.onclick = () => this.showTransactionModal();
+
+      // Mobile view switcher & sticky bottom bar
+      document.querySelectorAll('#clapos-mobile-tabs .clapos-mobile-tab').forEach(btn => {
+        btn.onclick = () => this.switchMobileTab(btn.dataset.mobTab);
+      });
+      const mobViewBtn = document.getElementById('btn-mob-view-order');
+      if (mobViewBtn) mobViewBtn.onclick = () => this.switchMobileTab('cart');
+      const mobBackBtn = document.getElementById('btn-mob-back-menu');
+      if (mobBackBtn) mobBackBtn.onclick = () => this.switchMobileTab('menu');
     },
 
     // ── 1. Customer Modal (Auto-fill by Phone, Suggestions, Reward Points & Custom Discount) ──
@@ -1457,7 +1537,8 @@
           qty: item.qty,
           unitPrice: item.price,
           total: item.total,
-          costPrice: 0 // No cost price
+          costPrice: 0, // No cost price
+          notes: item.notes || ''
         }));
 
         const payments = [{
@@ -1476,6 +1557,15 @@
           orderRecord.rewardPointsUsed = (result && result.rewardPointsUsed !== undefined) ? result.rewardPointsUsed : pointsUsed;
           H.showToast(`Order #${invoiceId} processed! Token #${orderRecord.tokenNo}`, 'success');
           H.hideModal();
+
+          // Notify Kitchen Display and Customer Display immediately
+          try {
+            if (typeof BroadcastChannel !== 'undefined') {
+              const ch = new BroadcastChannel('zenpos_kitchen_sync');
+              ch.postMessage({ type: 'new_order', tokenNo: orderRecord.tokenNo });
+              ch.close();
+            }
+          } catch (e) {}
 
           // Update live header token counter for next customer
           const nextTokEl = document.getElementById('clapos-next-token');

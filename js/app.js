@@ -40,6 +40,8 @@
 
       R.register('/dashboard',         () => safeRender('Dashboard'));
       R.register('/new-order',         () => safeRender('NewOrder'));
+      R.register('/kitchen-display',   () => safeRender('KitchenDisplay'));
+      R.register('/customer-display',  () => safeRender('CustomerDisplay'));
       R.register('/edit-order/:id',    (p) => safeRender('EditOrder', p.id));
       R.register('/sales-list',        () => safeRender('SalesList'));
       R.register('/cash-drawer',       () => safeRender('CashDrawer'));
@@ -73,6 +75,7 @@
         }
       });
       R.register('/users',             () => safeRender('Users'));
+      R.register('/activity-log',      () => safeRender('ActivityLog'));
       R.register('/label-printer',      () => safeRender('LabelPrinter'));
 
       // Pre-load dynamic payment channels and icons
@@ -83,6 +86,23 @@
       this._updateHeaderDate();
       this._setupSettings();
       this._updateUserHeader();
+      this._setupMobileTableObserver();
+    },
+
+    _setupMobileTableObserver() {
+      const H = POS.Helpers;
+      if (!H || typeof H.enhanceMobileTables !== 'function') return;
+      const target = document.getElementById('main-content') || document.body;
+      let timer = null;
+      const runEnhance = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          H.enhanceMobileTables(document);
+        }, 40);
+      };
+      runEnhance();
+      const observer = new MutationObserver(runEnhance);
+      observer.observe(target, { childList: true, subtree: true });
     },
 
     /* ── Sidebar behaviour ─────────────────────────── */
@@ -184,6 +204,8 @@
 
         setDisplay('nav-grp-dashboard', H.hasPermission('dashboard', user));
         setDisplay('nav-grp-new-order', H.hasPermission('pos', user) || H.hasPermission('new-order', user));
+        setDisplay('nav-grp-kitchen-display', H.hasPermission('kitchen_display', user) || H.hasPermission('pos', user) || user.role === 'admin' || user.role === 'manager' || user.role === 'cashier');
+        setDisplay('nav-grp-customer-display', H.hasPermission('customer_display', user) || H.hasPermission('pos', user) || user.role === 'admin' || user.role === 'manager' || user.role === 'cashier');
 
         // Direct nav items
         setDisplay('nav-grp-sales-list', H.hasPermission('sales_list', user) || H.hasPermission('sales', user));
@@ -208,6 +230,7 @@
         setDisplay('nav-grp-reports', H.hasPermission('reports', user));
         setDisplay('nav-grp-coupons', H.hasPermission('coupons', user));
         setDisplay('nav-grp-customers', H.hasPermission('customers', user));
+        setDisplay('nav-grp-activity-log', H.hasPermission('activity_log', user) || user.role === 'admin' || user.role === 'manager');
 
         // Settings group sub-items
         const canInvoiceSettings = H.hasPermission('invoice_settings', user);

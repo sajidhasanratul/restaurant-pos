@@ -62,6 +62,7 @@ async function initDatabaseConnection() {
 
     mysqlPool = mysql.createPool({
       ...config.db,
+      charset: 'utf8mb4',
       dateStrings: true,
       waitForConnections: true,
       connectionLimit: 15,

@@ -33,6 +33,62 @@ process.on('unhandledRejection', (reason, promise) => {
 // ── Dual Database Adapter (MySQL + SQLite Fallback) ──
 const { dbQuery, getPool, isMySQL } = require('./db');
 
+// ── Activity Log Helper & Global Mutation Auditor ─
+const logActivity = async (req, opts = {}) => {
+  try {
+    const id = 'act_' + Date.now().toString(36) + '_' + Math.random().toString(36).substr(2, 6);
+    const userId = opts.userId !== undefined ? opts.userId : (req?.headers?.['x-user-id'] || null);
+    const userName = opts.userName !== undefined ? opts.userName : (req?.headers?.['x-user-name'] || 'System');
+    const userRole = opts.userRole !== undefined ? opts.userRole : (req?.headers?.['x-user-role'] || 'system');
+    const action = String(opts.action || 'SYSTEM_EVENT').toUpperCase();
+    const category = String(opts.category || 'general').toLowerCase();
+    const targetId = opts.targetId ? String(opts.targetId) : null;
+    const details = opts.details ? String(opts.details) : '';
+    const rawIp = req?.headers?.['x-forwarded-for'] || req?.ip || req?.socket?.remoteAddress || '';
+    const ipAddress = String(rawIp).split(',')[0].trim().slice(0, 64);
+    const createdAt = getBangladeshDateTimeString(new Date());
+
+    if (req) req._activityLogged = true;
+
+    await dbQuery(
+      `INSERT INTO activity_logs (id, userId, userName, userRole, action, category, targetId, details, ipAddress, createdAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, userId, userName, userRole, action, category, targetId, details, ipAddress, createdAt]
+    );
+  } catch (err) {
+    console.warn('[ActivityLog] Failed to record activity:', err.message);
+  }
+};
+
+// Automatic audit trail for any mutating /api/* route not explicitly logged
+app.use('/api', (req, res, next) => {
+  if (!['POST', 'PUT', 'DELETE'].includes(req.method)) return next();
+
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    try {
+      if (!req._activityLogged && res.statusCode < 400 && !req.path.startsWith('/activity-logs')) {
+        const cleanPath = req.path.replace(/^\/+/, '');
+        const segs = cleanPath.split('/').filter(Boolean);
+        const resource = segs[0] || 'system';
+        const targetId = segs[1] || (req.body && (req.body.id || req.body.code || req.body.invoiceId)) || null;
+        const verb = req.method === 'POST' ? 'CREATE' : (req.method === 'PUT' ? 'UPDATE' : 'DELETE');
+        const label = (req.body && (req.body.name || req.body.title || req.body.supplier_name || req.body.itemName || req.body.productName || req.body.code || req.body.username || req.body.reason)) || '';
+        const amt = req.body && req.body.amount !== undefined ? ` • ৳${Number(req.body.amount).toFixed(2)}` : '';
+        const details = `${req.method} /api/${cleanPath}${label ? ` (${label})` : ''}${amt}`;
+        logActivity(req, {
+          action: `${verb}_${resource.replace(/-/g, '_').toUpperCase()}`,
+          category: resource.replace(/-/g, '_'),
+          targetId,
+          details
+        });
+      }
+    } catch (e) { /* ignore audit hook errors */ }
+    return origJson(body);
+  };
+  next();
+});
+
 // Helper to safely format date strings into MySQL DATETIME ('YYYY-MM-DD HH:MM:SS') in Bangladesh GMT+6 Time
 const getBangladeshDateTimeString = (dateVal = new Date()) => {
   const d = (dateVal instanceof Date) ? dateVal : new Date(dateVal);
@@ -369,6 +425,23 @@ const initDB = async () => {
     token VARCHAR(255) PRIMARY KEY,
     expires_at BIGINT NOT NULL
   )`);
+
+  await dbQuery(`CREATE TABLE IF NOT EXISTS activity_logs (
+    id VARCHAR(60) PRIMARY KEY,
+    userId VARCHAR(50) DEFAULT NULL,
+    userName VARCHAR(100) DEFAULT 'System',
+    userRole VARCHAR(50) DEFAULT 'system',
+    action VARCHAR(100) NOT NULL,
+    category VARCHAR(60) DEFAULT 'general',
+    targetId VARCHAR(80) DEFAULT NULL,
+    details TEXT,
+    ipAddress VARCHAR(64) DEFAULT NULL,
+    createdAt DATETIME NOT NULL
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+
+  try {
+    await dbQuery(`ALTER TABLE activity_logs CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+  } catch (e) { /* ignore */ }
 
   // Auto-migration check: If users lacks email column, add it.
   try {
@@ -842,7 +915,7 @@ const initDB = async () => {
     console.warn('Warning seeding ingredient costs:', ingCostErr.message);
   }
 
-  // Auto-migration: ensure orderType and tableName exist on orders
+  // Auto-migration: ensure orderType, tableName, tokenNo and kitchen workflow columns exist on orders
   try {
     const oCols = await dbQuery(`SHOW COLUMNS FROM orders`);
     const oColNames = new Set((oCols || []).map(c => c.Field));
@@ -854,6 +927,32 @@ const initDB = async () => {
     }
     if (!oColNames.has('tokenNo')) {
       await dbQuery(`ALTER TABLE orders ADD COLUMN tokenNo INT DEFAULT 1`);
+    }
+    if (!oColNames.has('kitchenStatus')) {
+      await dbQuery(`ALTER TABLE orders ADD COLUMN kitchenStatus VARCHAR(30) DEFAULT 'pending'`);
+      // Mark pre-existing historical orders as delivered so they do not flood the kitchen display
+      await dbQuery(`UPDATE orders SET kitchenStatus = 'delivered' WHERE kitchenStatus IS NULL OR kitchenStatus = 'pending'`);
+    }
+    if (!oColNames.has('kitchenAcceptedAt')) {
+      await dbQuery(`ALTER TABLE orders ADD COLUMN kitchenAcceptedAt DATETIME NULL DEFAULT NULL`);
+    }
+    if (!oColNames.has('kitchenReadyAt')) {
+      await dbQuery(`ALTER TABLE orders ADD COLUMN kitchenReadyAt DATETIME NULL DEFAULT NULL`);
+    }
+    if (!oColNames.has('kitchenDeliveredAt')) {
+      await dbQuery(`ALTER TABLE orders ADD COLUMN kitchenDeliveredAt DATETIME NULL DEFAULT NULL`);
+    }
+  } catch (err) { /* ignore */ }
+
+  // Auto-migration: ensure kitchenDone and notes exist on orderItems
+  try {
+    const oiCols = await dbQuery(`SHOW COLUMNS FROM orderItems`);
+    const oiColNames = new Set((oiCols || []).map(c => c.Field));
+    if (!oiColNames.has('kitchenDone')) {
+      await dbQuery(`ALTER TABLE orderItems ADD COLUMN kitchenDone TINYINT(1) DEFAULT 0`);
+    }
+    if (!oiColNames.has('notes')) {
+      await dbQuery(`ALTER TABLE orderItems ADD COLUMN notes VARCHAR(255) DEFAULT ''`);
     }
   } catch (err) { /* ignore */ }
 
@@ -931,6 +1030,7 @@ const initDB = async () => {
     await ensureTableIndex('orders', 'idx_orders_customerPhone', 'customerPhone');
     await ensureTableIndex('orders', 'idx_orders_customerId', 'customerId');
     await ensureTableIndex('orders', 'idx_orders_tokenNo_date', 'tokenNo, date');
+    await ensureTableIndex('orders', 'idx_orders_kitchenStatus_date', 'kitchenStatus, date');
 
     // OrderItems indexes (order matching, item performance, search)
     await ensureTableIndex('orderItems', 'idx_orderItems_orderId', 'orderId');
@@ -961,6 +1061,12 @@ const initDB = async () => {
 
     // Supplier Payments indexes
     await ensureTableIndex('supplier_payments', 'idx_supplier_payments_date', 'date');
+
+    // Activity Logs indexes
+    await ensureTableIndex('activity_logs', 'idx_activity_logs_createdAt', 'createdAt');
+    await ensureTableIndex('activity_logs', 'idx_activity_logs_category', 'category');
+    await ensureTableIndex('activity_logs', 'idx_activity_logs_action', 'action');
+    await ensureTableIndex('activity_logs', 'idx_activity_logs_userName', 'userName');
 
     // Auto-link historical orders where customerId was null but customerPhone matches customers.phone
     try {
@@ -1041,25 +1147,25 @@ initDB().catch(console.error);
 
 // ── Authentication Middleware & Module Permissions ───
 const ALL_MODULES = [
-  'pos', 'sales_list', 'cash_drawer',
+  'pos', 'kitchen_display', 'customer_display', 'sales_list', 'cash_drawer',
   'products', 'tables',
   'dashboard', 'expenses', 'ingredient_costs', 'suppliers', 'reports',
   'gallery', 'customers', 'coupons', 'invoice_settings',
-  'payment_methods', 'report_settings', 'users'
+  'payment_methods', 'report_settings', 'users', 'activity_log'
 ];
 
 const getDefaultPermissions = (role) => {
   if (role === 'admin') return ['*'];
   if (role === 'manager') {
     return [
-      'dashboard', 'pos', 'sales_list', 'cash_drawer',
+      'dashboard', 'pos', 'kitchen_display', 'customer_display', 'sales_list', 'cash_drawer',
       'products', 'tables',
       'expenses', 'ingredient_costs', 'suppliers', 'customers', 'invoice_settings',
       'payment_methods', 'gallery', 'report_settings'
     ];
   }
   if (role === 'cashier') {
-    return ['pos', 'sales_list', 'cash_drawer', 'products', 'gallery'];
+    return ['pos', 'kitchen_display', 'customer_display', 'sales_list', 'cash_drawer', 'products', 'gallery'];
   }
   return [];
 };
@@ -1091,6 +1197,15 @@ app.post('/api/auth/login', async (req, res) => {
     if (!Array.isArray(perms) || perms.length === 0) {
       perms = getDefaultPermissions(user.role);
     }
+    await logActivity(req, {
+      userId: user.id,
+      userName: user.name,
+      userRole: user.role,
+      action: 'LOGIN',
+      category: 'auth',
+      targetId: user.id,
+      details: `User "${user.name}" (@${user.username}, role: ${user.role}) signed in`
+    });
     res.json({
       success: true,
       user: {
@@ -1102,6 +1217,26 @@ app.post('/api/auth/login', async (req, res) => {
         permissions: perms
       }
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/logout', async (req, res) => {
+  try {
+    const userName = (req.body && req.body.name) || req.headers['x-user-name'] || 'Staff';
+    const userRole = (req.body && req.body.role) || req.headers['x-user-role'] || 'staff';
+    const userId = (req.body && req.body.id) || req.headers['x-user-id'] || null;
+    await logActivity(req, {
+      userId,
+      userName,
+      userRole,
+      action: 'LOGOUT',
+      category: 'auth',
+      targetId: userId,
+      details: `User "${userName}" signed out`
+    });
+    res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1125,6 +1260,15 @@ app.put('/api/auth/change-password', async (req, res) => {
     }
 
     await dbQuery(`UPDATE users SET password = ? WHERE id = ?`, [newPassword, userId]);
+    await logActivity(req, {
+      userId,
+      userName: rows[0].name,
+      userRole: rows[0].role,
+      action: 'CHANGE_PASSWORD',
+      category: 'auth',
+      targetId: userId,
+      details: `User "${rows[0].name}" changed their account password`
+    });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1296,6 +1440,11 @@ app.put('/api/settings', verifyRole(['admin', 'manager']), async (req, res) => {
         await dbQuery(`INSERT INTO settings (key_name, val) VALUES (?, ?) ON DUPLICATE KEY UPDATE val = VALUES(val)`, [key, String(val)]);
       }
     }
+    await logActivity(req, {
+      action: 'UPDATE_SETTINGS',
+      category: 'settings',
+      details: `Updated settings (${Object.keys(settings).slice(0, 6).join(', ')}${Object.keys(settings).length > 6 ? '...' : ''})`
+    });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2110,6 +2259,13 @@ app.post('/api/cash-drawer/add', async (req, res) => {
       [id, numAmount, formattedDate, noteText, operatorName]
     );
 
+    await logActivity(req, {
+      action: 'CASH_DRAWER_ADD',
+      category: 'cash_drawer',
+      targetId: id,
+      details: `Added ৳${numAmount.toFixed(2)} to Cash Drawer (${noteText})`
+    });
+
     const balRows = await dbQuery(
       `SELECT COALESCE(SUM(CASE WHEN type IN ('cash_sale', 'add_cash') THEN amount WHEN type = 'withdraw_cash' THEN -amount ELSE 0 END), 0) AS currentBalance FROM cash_drawer_transactions`
     );
@@ -2166,6 +2322,13 @@ app.post('/api/cash-drawer/withdraw', async (req, res) => {
       [id, numAmount, formattedDate, noteText, operatorName]
     );
 
+    await logActivity(req, {
+      action: 'CASH_DRAWER_WITHDRAW',
+      category: 'cash_drawer',
+      targetId: id,
+      details: `Withdrew ৳${numAmount.toFixed(2)} from Cash Drawer (${noteText})`
+    });
+
     const newBalance = currentBalance - numAmount;
 
     res.json({
@@ -2209,6 +2372,12 @@ app.post('/api/users', verifyRole(['admin']), async (req, res) => {
     const permsJson = JSON.stringify(Array.isArray(permissions) ? permissions : getDefaultPermissions(role));
     await dbQuery(`INSERT INTO users (id, username, password, name, role, email, permissions) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [id, username, password, name, role, email || null, permsJson]);
+    await logActivity(req, {
+      action: 'CREATE_USER',
+      category: 'users',
+      targetId: id,
+      details: `Created user "${name}" (@${username}, role: ${role})`
+    });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2227,6 +2396,12 @@ app.put('/api/users/:id', verifyRole(['admin']), async (req, res) => {
       await dbQuery(`UPDATE users SET username = ?, name = ?, role = ?, email = ?, permissions = ? WHERE id = ?`,
         [username, name, role, email || null, permsJson, uid]);
     }
+    await logActivity(req, {
+      action: 'UPDATE_USER',
+      category: 'users',
+      targetId: uid,
+      details: `Updated user "${name}" (@${username}, role: ${role})`
+    });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -3477,6 +3652,7 @@ app.get('/api/orders', async (req, res) => {
         COALESCE(o.orderType, 'Dine In') as orderType, 
         COALESCE(o.tableName, 'Table 01') as tableName, 
         COALESCE(o.tokenNo, 1) as tokenNo,
+        COALESCE(o.kitchenStatus, 'pending') as kitchenStatus,
         COALESCE(o.rewardPointsUsed, 0) as rewardPointsUsed,
         COALESCE(o.rewardPointsDiscount, 0) as rewardPointsDiscount,
         COALESCE(o.rewardPointsEarned, 0) as rewardPointsEarned,
@@ -3912,6 +4088,254 @@ app.get('/api/next-token', async (req, res) => {
   }
 });
 
+// ── Kitchen Display System (KDS) Endpoints ───────────
+app.get('/api/kitchen/orders', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const today = getBangladeshDateOnlyString(new Date());
+    const nowBD = getBangladeshDateTimeString(new Date());
+    const targetDate = req.query.date || today;
+    const includeDelivered = req.query.includeDelivered === 'true';
+
+    const statusFilter = includeDelivered
+      ? `COALESCE(o.kitchenStatus, 'pending') IN ('pending', 'preparing', 'ready', 'delivered')`
+      : `COALESCE(o.kitchenStatus, 'pending') IN ('pending', 'preparing', 'ready')`;
+
+    const orders = await dbQuery(`
+      SELECT
+        o.id,
+        o.invoiceId,
+        COALESCE(o.tokenNo, 1) AS tokenNo,
+        COALESCE(o.orderType, 'Dine In') AS orderType,
+        COALESCE(o.tableName, 'Table 01') AS tableName,
+        COALESCE(o.customerName, '') AS customerName,
+        DATE_FORMAT(o.date, '%Y-%m-%d %H:%i:%s') AS date,
+        DATE_FORMAT(o.kitchenAcceptedAt, '%Y-%m-%d %H:%i:%s') AS kitchenAcceptedAt,
+        DATE_FORMAT(o.kitchenReadyAt, '%Y-%m-%d %H:%i:%s') AS kitchenReadyAt,
+        DATE_FORMAT(o.kitchenDeliveredAt, '%Y-%m-%d %H:%i:%s') AS kitchenDeliveredAt,
+        COALESCE(o.kitchenStatus, 'pending') AS kitchenStatus,
+        GREATEST(0, TIMESTAMPDIFF(SECOND, o.date, ?)) AS elapsedSeconds,
+        GREATEST(0, TIMESTAMPDIFF(SECOND, COALESCE(o.kitchenAcceptedAt, o.date), ?)) AS prepElapsedSeconds
+      FROM orders o
+      WHERE DATE(o.date) = ?
+        AND (o.status IS NULL OR o.status NOT IN ('cancelled', 'void'))
+        AND ${statusFilter}
+      ORDER BY
+        CASE COALESCE(o.kitchenStatus, 'pending')
+          WHEN 'pending' THEN 1
+          WHEN 'preparing' THEN 2
+          WHEN 'ready' THEN 3
+          ELSE 4
+        END ASC,
+        o.date ASC,
+        o.tokenNo ASC
+    `, [nowBD, nowBD, targetDate]);
+
+    const countRows = await dbQuery(`
+      SELECT
+        SUM(CASE WHEN COALESCE(kitchenStatus, 'pending') = 'pending' THEN 1 ELSE 0 END) AS pendingCount,
+        SUM(CASE WHEN COALESCE(kitchenStatus, 'pending') = 'preparing' THEN 1 ELSE 0 END) AS preparingCount,
+        SUM(CASE WHEN COALESCE(kitchenStatus, 'pending') = 'ready' THEN 1 ELSE 0 END) AS readyCount,
+        SUM(CASE WHEN COALESCE(kitchenStatus, 'pending') = 'delivered' THEN 1 ELSE 0 END) AS deliveredCount
+      FROM orders
+      WHERE DATE(date) = ?
+        AND (status IS NULL OR status NOT IN ('cancelled', 'void'))
+    `, [targetDate]);
+
+    let itemsByOrder = {};
+    if (orders.length > 0) {
+      const orderIds = orders.map(o => o.id);
+      const placeholders = orderIds.map(() => '?').join(',');
+      const items = await dbQuery(`
+        SELECT
+          id,
+          orderId,
+          productId,
+          productName,
+          COALESCE(variationName, '') AS variationName,
+          qty,
+          COALESCE(kitchenDone, 0) AS kitchenDone,
+          COALESCE(notes, '') AS notes
+        FROM orderItems
+        WHERE orderId IN (${placeholders})
+        ORDER BY id ASC
+      `, orderIds);
+
+      for (const it of items) {
+        if (!itemsByOrder[it.orderId]) itemsByOrder[it.orderId] = [];
+        itemsByOrder[it.orderId].push({
+          ...it,
+          kitchenDone: Boolean(it.kitchenDone)
+        });
+      }
+    }
+
+    const enriched = orders.map(o => ({
+      ...o,
+      items: itemsByOrder[o.id] || []
+    }));
+
+    const c = (countRows && countRows[0]) || {};
+    res.json({
+      orders: enriched,
+      serverTime: nowBD,
+      serverTimestamp: Date.now(),
+      counts: {
+        pending: Number(c.pendingCount) || 0,
+        preparing: Number(c.preparingCount) || 0,
+        ready: Number(c.readyCount) || 0,
+        delivered: Number(c.deliveredCount) || 0
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/kitchen/items/:itemId/toggle', async (req, res) => {
+  try {
+    const itemId = req.params.itemId;
+    const rows = await dbQuery(`SELECT id, orderId, productName, COALESCE(kitchenDone, 0) AS kitchenDone FROM orderItems WHERE id = ?`, [itemId]);
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({ error: 'Order item not found' });
+    }
+    const nextDone = req.body && req.body.kitchenDone !== undefined
+      ? (req.body.kitchenDone ? 1 : 0)
+      : (rows[0].kitchenDone ? 0 : 1);
+
+    await dbQuery(`UPDATE orderItems SET kitchenDone = ? WHERE id = ?`, [nextDone, itemId]);
+    await logActivity(req, {
+      action: 'KITCHEN_ITEM_TOGGLE',
+      category: 'kitchen',
+      targetId: rows[0].orderId,
+      details: `Marked kitchen item "${rows[0].productName}" as ${nextDone ? 'done' : 'pending'}`
+    });
+    res.json({ success: true, id: itemId, orderId: rows[0].orderId, kitchenDone: Boolean(nextDone) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/kitchen/orders/:id/status', async (req, res) => {
+  const connection = await getPool().getConnection();
+  try {
+    await connection.beginTransaction();
+    const orderId = req.params.id;
+    const { kitchenStatus } = req.body || {};
+    const allowed = ['pending', 'preparing', 'ready', 'delivered'];
+    if (!allowed.includes(kitchenStatus)) {
+      await connection.rollback();
+      return res.status(400).json({ error: 'Invalid kitchenStatus value' });
+    }
+
+    const [existing] = await connection.execute(`SELECT id, tokenNo, COALESCE(kitchenStatus, 'pending') AS kitchenStatus FROM orders WHERE id = ?`, [orderId]);
+    if (!existing || existing.length === 0) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    const nowBD = getBangladeshDateTimeString(new Date());
+
+    if (kitchenStatus === 'preparing') {
+      await connection.execute(
+        `UPDATE orders SET kitchenStatus = 'preparing', kitchenAcceptedAt = COALESCE(kitchenAcceptedAt, ?) WHERE id = ?`,
+        [nowBD, orderId]
+      );
+    } else if (kitchenStatus === 'ready') {
+      await connection.execute(
+        `UPDATE orders SET kitchenStatus = 'ready', kitchenAcceptedAt = COALESCE(kitchenAcceptedAt, ?), kitchenReadyAt = ? WHERE id = ?`,
+        [nowBD, nowBD, orderId]
+      );
+      await connection.execute(`UPDATE orderItems SET kitchenDone = 1 WHERE orderId = ?`, [orderId]);
+    } else if (kitchenStatus === 'delivered') {
+      await connection.execute(
+        `UPDATE orders SET kitchenStatus = 'delivered', kitchenReadyAt = COALESCE(kitchenReadyAt, ?), kitchenDeliveredAt = ? WHERE id = ?`,
+        [nowBD, nowBD, orderId]
+      );
+      await connection.execute(`UPDATE orderItems SET kitchenDone = 1 WHERE orderId = ?`, [orderId]);
+    } else {
+      await connection.execute(
+        `UPDATE orders SET kitchenStatus = 'pending' WHERE id = ?`,
+        [orderId]
+      );
+    }
+
+    await connection.commit();
+    await logActivity(req, {
+      action: 'KITCHEN_STATUS',
+      category: 'kitchen',
+      targetId: orderId,
+      details: `Kitchen Token #${String(existing[0].tokenNo || 1).padStart(2, '0')} changed from ${existing[0].kitchenStatus} to ${kitchenStatus}`
+    });
+    res.json({
+      success: true,
+      orderId,
+      tokenNo: existing[0].tokenNo,
+      kitchenStatus,
+      updatedAt: nowBD
+    });
+  } catch (err) {
+    await connection.rollback();
+    res.status(500).json({ error: err.message });
+  } finally {
+    connection.release();
+  }
+});
+
+// ── Customer Display Public Status Endpoint ──────────
+app.get('/api/customer-display/orders', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const today = getBangladeshDateOnlyString(new Date());
+    const nowBD = getBangladeshDateTimeString(new Date());
+
+    const rows = await dbQuery(`
+      SELECT
+        o.id,
+        COALESCE(o.tokenNo, 1) AS tokenNo,
+        COALESCE(o.orderType, 'Dine In') AS orderType,
+        COALESCE(o.tableName, 'Table 01') AS tableName,
+        COALESCE(o.kitchenStatus, 'pending') AS kitchenStatus,
+        DATE_FORMAT(o.date, '%Y-%m-%d %H:%i:%s') AS date,
+        DATE_FORMAT(o.kitchenAcceptedAt, '%Y-%m-%d %H:%i:%s') AS kitchenAcceptedAt,
+        DATE_FORMAT(o.kitchenReadyAt, '%Y-%m-%d %H:%i:%s') AS kitchenReadyAt
+      FROM orders o
+      WHERE DATE(o.date) = ?
+        AND (o.status IS NULL OR o.status NOT IN ('cancelled', 'void'))
+        AND COALESCE(o.kitchenStatus, 'pending') IN ('pending', 'preparing', 'ready')
+      ORDER BY o.tokenNo ASC, o.date ASC
+    `, [today]);
+
+    const storeRows = await dbQuery(`SELECT key_name, val FROM settings WHERE key_name IN ('store_name', 'invoice_logo')`);
+    const stMap = {};
+    (storeRows || []).forEach(r => { stMap[r.key_name] = r.val; });
+
+    const pending = [];
+    const preparing = [];
+    const ready = [];
+
+    for (const r of rows) {
+      if (r.kitchenStatus === 'ready') ready.push(r);
+      else if (r.kitchenStatus === 'preparing') preparing.push(r);
+      else if (r.kitchenStatus === 'pending') pending.push(r);
+    }
+
+    // Sort Ready newest-ready first so freshly ready tokens stand out at the top
+    ready.sort((a, b) => String(b.kitchenReadyAt || b.date).localeCompare(String(a.kitchenReadyAt || a.date)));
+
+    res.json({
+      storeName: stMap.store_name || 'ZenPos Restaurant',
+      storeLogo: stMap.invoice_logo || '',
+      serverTime: nowBD,
+      pending,
+      preparing,
+      ready
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/orderItems', async (req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -4089,6 +4513,10 @@ app.delete('/api/orders/:id', verifyRole(['admin']), async (req, res) => {
       }
     }
 
+    // Get order info before delete for audit log
+    const [existingOrdRows] = await connection.execute(`SELECT invoiceId, tokenNo, grandTotal FROM orders WHERE id = ?`, [oid]);
+    const existingOrd = existingOrdRows && existingOrdRows[0];
+
     // 2. Delete payments, orderItems, and the order itself
     await connection.execute(`DELETE FROM payments WHERE orderId = ?`, [oid]);
     await connection.execute(`DELETE FROM orderItems WHERE orderId = ?`, [oid]);
@@ -4096,6 +4524,12 @@ app.delete('/api/orders/:id', verifyRole(['admin']), async (req, res) => {
     await connection.execute(`DELETE FROM cash_drawer_transactions WHERE orderId = ?`, [oid]);
 
     await connection.commit();
+    await logActivity(req, {
+      action: 'DELETE_ORDER',
+      category: 'orders',
+      targetId: oid,
+      details: `Deleted Order ${existingOrd ? `${existingOrd.invoiceId} (Token #${String(existingOrd.tokenNo || 1).padStart(2, '0')}, ৳${Number(existingOrd.grandTotal || 0).toFixed(2)})` : oid}`
+    });
     res.json({ success: true });
   } catch (err) {
     await connection.rollback();
@@ -4175,17 +4609,17 @@ app.post('/api/orders', async (req, res) => {
     await connection.execute(`INSERT INTO orders (
       id, invoiceId, customerId, customerName, customerPhone, date, subtotal, discountType, 
       discountValue, discountAmount, taxPercent, taxAmount, grandTotal, paidAmount, dueAmount, returnedAmount, status, orderType, tableName, tokenNo,
-      rewardPointsUsed, rewardPointsDiscount, rewardPointsEarned
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      kitchenStatus, rewardPointsUsed, rewardPointsDiscount, rewardPointsEarned
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [order.id, order.invoiceId, assignedCustId, finalCustName, finalCustPhone, formattedDate, order.subtotal,
       order.discountType, order.discountValue, order.discountAmount, order.taxPercent, order.taxAmount, order.grandTotal,
       order.paidAmount, order.dueAmount, order.returnedAmount, order.status || 'completed', order.orderType || 'Dine In', order.tableName || 'Table 01', nextToken,
-      rewardPointsUsed, rewardPointsDiscount, rewardPointsEarned]);
+      order.kitchenStatus || 'pending', rewardPointsUsed, rewardPointsDiscount, rewardPointsEarned]);
 
     for (const item of items) {
-      await connection.execute(`INSERT INTO orderItems (id, orderId, productId, productName, variationName, qty, unitPrice, total, costPrice) 
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [item.id, order.id, item.productId, item.productName, item.variationName || '', item.qty, item.unitPrice, item.total, parseFloat(item.costPrice) || 0.00]);
+      await connection.execute(`INSERT INTO orderItems (id, orderId, productId, productName, variationName, qty, unitPrice, total, costPrice, kitchenDone, notes) 
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [item.id, order.id, item.productId, item.productName, item.variationName || '', item.qty, item.unitPrice, item.total, parseFloat(item.costPrice) || 0.00, 0, item.notes || '']);
 
       // Stock tracking completely removed for restaurant POS
     }
@@ -4217,6 +4651,12 @@ app.post('/api/orders', async (req, res) => {
     await connection.execute(`UPDATE counters SET val = val + 1 WHERE key_name = 'invoice'`);
 
     await connection.commit();
+    await logActivity(req, {
+      action: 'PLACE_ORDER',
+      category: 'orders',
+      targetId: order.id,
+      details: `Placed Order Token #${String(nextToken).padStart(2, '0')} (${order.invoiceId}) • ৳${Number(order.grandTotal || 0).toFixed(2)} • ${order.orderType || 'Dine In'} (${order.tableName || 'Table 01'}) • ${items.length} item(s)`
+    });
     res.json({ success: true, tokenNo: nextToken, invoiceId: order.invoiceId, rewardPointsEarned, rewardPointsUsed });
   } catch (err) {
     await connection.rollback();
@@ -4246,6 +4686,13 @@ app.put('/api/orders/:id', verifyRole(['admin', 'manager']), async (req, res) =>
       }
     }
 
+    // Preserve existing token, table, and kitchen workflow fields if omitted in edit payload
+    const [prevOrdRows] = await connection.execute(
+      `SELECT orderType, tableName, tokenNo, kitchenStatus, kitchenAcceptedAt, kitchenReadyAt, kitchenDeliveredAt FROM orders WHERE id = ?`,
+      [oid]
+    );
+    const prevOrd = (prevOrdRows && prevOrdRows[0]) || {};
+
     // 2. Delete old records
     await connection.execute(`DELETE FROM orders WHERE id = ?`, [oid]);
     await connection.execute(`DELETE FROM orderItems WHERE orderId = ?`, [oid]);
@@ -4257,16 +4704,24 @@ app.put('/api/orders/:id', verifyRole(['admin', 'manager']), async (req, res) =>
 
     await connection.execute(`INSERT INTO orders (
       id, invoiceId, customerId, customerName, customerPhone, date, subtotal, discountType, 
-      discountValue, discountAmount, taxPercent, taxAmount, grandTotal, paidAmount, dueAmount, returnedAmount, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [oid, order.invoiceId, order.customerId, order.customerName, order.customerPhone, formattedDate, order.subtotal,
-      order.discountType, order.discountValue, order.discountAmount, order.taxPercent, order.taxAmount, order.grandTotal,
-      order.paidAmount, order.dueAmount, order.returnedAmount, order.status]);
+      discountValue, discountAmount, taxPercent, taxAmount, grandTotal, paidAmount, dueAmount, returnedAmount, status,
+      orderType, tableName, tokenNo, kitchenStatus, kitchenAcceptedAt, kitchenReadyAt, kitchenDeliveredAt
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [oid, order.invoiceId, order.customerId ?? null, order.customerName ?? '', order.customerPhone ?? '', formattedDate, order.subtotal ?? 0,
+      order.discountType ?? 'none', order.discountValue ?? 0, order.discountAmount ?? 0, order.taxPercent ?? 0, order.taxAmount ?? 0, order.grandTotal ?? 0,
+      order.paidAmount ?? 0, order.dueAmount ?? 0, order.returnedAmount ?? 0, order.status ?? 'completed',
+      order.orderType || prevOrd.orderType || 'Dine In',
+      order.tableName || prevOrd.tableName || 'Table 01',
+      order.tokenNo || prevOrd.tokenNo || 1,
+      order.kitchenStatus || prevOrd.kitchenStatus || 'pending',
+      prevOrd.kitchenAcceptedAt ?? null,
+      prevOrd.kitchenReadyAt ?? null,
+      prevOrd.kitchenDeliveredAt ?? null]);
 
     for (const item of items) {
-      await connection.execute(`INSERT INTO orderItems (id, orderId, productId, productName, variationName, qty, unitPrice, total, costPrice) 
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [item.id, oid, item.productId, item.productName, item.variationName, item.qty, item.unitPrice, item.total, parseFloat(item.costPrice) || 0.00]);
+      await connection.execute(`INSERT INTO orderItems (id, orderId, productId, productName, variationName, qty, unitPrice, total, costPrice, kitchenDone, notes) 
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [item.id, oid, item.productId, item.productName, item.variationName || '', item.qty, item.unitPrice, item.total, parseFloat(item.costPrice) || 0.00, item.kitchenDone ? 1 : 0, item.notes || '']);
 
       if (item.productId && !item.productId.startsWith('custom_')) {
         if (item.variationName) {
@@ -4302,6 +4757,12 @@ app.put('/api/orders/:id', verifyRole(['admin', 'manager']), async (req, res) =>
     }
 
     await connection.commit();
+    await logActivity(req, {
+      action: 'EDIT_ORDER',
+      category: 'orders',
+      targetId: oid,
+      details: `Edited Order ${order.invoiceId} • ৳${Number(order.grandTotal || 0).toFixed(2)} • ${items.length} item(s)`
+    });
     res.json({ success: true });
   } catch (err) {
     await connection.rollback();
@@ -4361,6 +4822,12 @@ app.post('/api/returns', async (req, res) => {
     await connection.execute(`UPDATE counters SET val = val + 1 WHERE key_name = 'return'`);
 
     await connection.commit();
+    await logActivity(req, {
+      action: 'EDIT_ORDER',
+      category: 'orders',
+      targetId: oid,
+      details: `Edited Order ${order.invoiceId} • ৳${Number(order.grandTotal || 0).toFixed(2)} • ${items.length} item(s)`
+    });
     res.json({ success: true });
   } catch (err) {
     await connection.rollback();
@@ -4466,12 +4933,113 @@ app.post('/api/backup/import', verifyRole(['admin']), async (req, res) => {
     }
 
     await connection.commit();
+    await logActivity(req, {
+      action: 'EDIT_ORDER',
+      category: 'orders',
+      targetId: oid,
+      details: `Edited Order ${order.invoiceId} • ৳${Number(order.grandTotal || 0).toFixed(2)} • ${items.length} item(s)`
+    });
     res.json({ success: true });
   } catch (err) {
     await connection.rollback();
     res.status(500).json({ error: err.message });
   } finally {
     connection.release();
+  }
+});
+
+// ── Activity Log Endpoint (100 per page by default) ──
+app.get('/api/activity-logs', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
+    const offset = (page - 1) * limit;
+    const { search, category, from, to, user } = req.query;
+
+    const whereClauses = [];
+    const params = [];
+
+    if (category && category !== 'all') {
+      whereClauses.push(`LOWER(category) = LOWER(?)`);
+      params.push(category);
+    }
+    if (user && user !== 'all') {
+      whereClauses.push(`LOWER(userName) = LOWER(?)`);
+      params.push(user);
+    }
+    if (from) {
+      whereClauses.push(`DATE(createdAt) >= ?`);
+      params.push(from);
+    }
+    if (to) {
+      whereClauses.push(`DATE(createdAt) <= ?`);
+      params.push(to);
+    }
+    if (search && search.trim()) {
+      const s = `%${search.trim().toLowerCase()}%`;
+      whereClauses.push(`(
+        LOWER(COALESCE(userName, '')) LIKE ? OR
+        LOWER(COALESCE(action, '')) LIKE ? OR
+        LOWER(COALESCE(category, '')) LIKE ? OR
+        LOWER(COALESCE(details, '')) LIKE ? OR
+        LOWER(COALESCE(targetId, '')) LIKE ?
+      )`);
+      params.push(s, s, s, s, s);
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    const countRows = await dbQuery(`SELECT COUNT(*) AS total FROM activity_logs ${whereSql}`, params);
+    const total = Number((countRows && countRows[0] && countRows[0].total) || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    const logs = await dbQuery(`
+      SELECT
+        id,
+        userId,
+        userName,
+        userRole,
+        action,
+        category,
+        targetId,
+        details,
+        ipAddress,
+        DATE_FORMAT(createdAt, '%Y-%m-%d %H:%i:%s') AS createdAt
+      FROM activity_logs
+      ${whereSql}
+      ORDER BY createdAt DESC, id DESC
+      LIMIT ${limit} OFFSET ${offset}
+    `, params);
+
+    const todayStr = getBangladeshDateOnlyString(new Date());
+    const statsRows = await dbQuery(`
+      SELECT
+        COUNT(*) AS totalAll,
+        SUM(CASE WHEN DATE(createdAt) = ? THEN 1 ELSE 0 END) AS todayTotal,
+        SUM(CASE WHEN DATE(createdAt) = ? AND action = 'LOGIN' THEN 1 ELSE 0 END) AS todayLogins,
+        SUM(CASE WHEN DATE(createdAt) = ? AND action IN ('PLACE_ORDER', 'EDIT_ORDER') THEN 1 ELSE 0 END) AS todayOrders
+      FROM activity_logs
+    `, [todayStr, todayStr, todayStr]);
+
+    const catRows = await dbQuery(`SELECT DISTINCT category FROM activity_logs ORDER BY category ASC`);
+    const st = (statsRows && statsRows[0]) || {};
+
+    res.json({
+      logs,
+      total,
+      page,
+      perPage: limit,
+      totalPages,
+      categories: (catRows || []).map(r => r.category).filter(Boolean),
+      stats: {
+        totalAll: Number(st.totalAll) || 0,
+        todayTotal: Number(st.todayTotal) || 0,
+        todayLogins: Number(st.todayLogins) || 0,
+        todayOrders: Number(st.todayOrders) || 0
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 

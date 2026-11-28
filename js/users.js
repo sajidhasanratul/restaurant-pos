@@ -6,6 +6,8 @@
       group: 'Sales & Order Operations',
       items: [
         { key: 'pos', label: 'POS / New Order', desc: 'Create restaurant orders and process transactions' },
+        { key: 'kitchen_display', label: 'Kitchen Display', desc: 'View pending orders, accept, mark items ready, and confirm delivery' },
+        { key: 'customer_display', label: 'Customer Display', desc: 'Show live preparing and ready-to-collect tokens to customers' },
         { key: 'sales_list', label: 'Sales List', desc: 'View past orders, token numbers, and invoices' },
         { key: 'cash_drawer', label: 'Cash Drawer', desc: 'Monitor cash balance, cash sales, add and withdraw cash' }
       ]
@@ -37,15 +39,16 @@
         { key: 'invoice_settings', label: 'Invoice & Print Settings', desc: 'Store header, receipts, paper formats' },
         { key: 'payment_methods', label: 'Payment Methods', desc: 'Configure cash, card, and digital wallets' },
         { key: 'report_settings', label: 'Report Settings', desc: 'Configure reporting settings' },
+        { key: 'activity_log', label: 'Activity Log', desc: 'View complete system audit log (100 per page)' },
         { key: 'users', label: 'Admin Control (Users)', desc: 'Grant employee access privileges and create accounts' }
       ]
     }
   ];
 
   const ROLE_DEFAULTS = {
-    cashier: ['pos', 'sales_list', 'cash_drawer', 'products', 'gallery'],
+    cashier: ['pos', 'kitchen_display', 'customer_display', 'sales_list', 'cash_drawer', 'products', 'gallery'],
     manager: [
-      'dashboard', 'pos', 'sales_list', 'cash_drawer', 'products', 'ingredient_costs',
+      'dashboard', 'pos', 'kitchen_display', 'customer_display', 'sales_list', 'cash_drawer', 'products', 'ingredient_costs',
       'expenses', 'suppliers', 'expired_wastes', 'damaged_products', 'customers', 'invoice_settings',
       'payment_methods', 'gallery', 'report_settings', 'reports'
     ],

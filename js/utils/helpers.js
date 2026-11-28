@@ -1234,6 +1234,10 @@
       const aliases = {
         'pos': ['new-order'],
         'new-order': ['pos'],
+        'kitchen_display': ['kitchen-display', 'pos'],
+        'kitchen-display': ['kitchen_display', 'pos'],
+        'customer_display': ['customer-display', 'pos'],
+        'customer-display': ['customer_display', 'pos'],
         'sales': ['sales_list', 'sales_return', 'return_list', 'custom_item_prices'],
         'sales_list': ['sales', 'sales-list'],
         'sales-list': ['sales', 'sales_list'],
@@ -1260,7 +1264,9 @@
         'expired_wastes': ['expired-wastes', 'expenses'],
         'expired-wastes': ['expired_wastes', 'expenses'],
         'damaged_products': ['damaged-products', 'expenses'],
-        'damaged-products': ['damaged_products', 'expenses']
+        'damaged-products': ['damaged_products', 'expenses'],
+        'activity_log': ['activity-log'],
+        'activity-log': ['activity_log']
       };
 
       const mapped = aliases[perm];
@@ -1611,6 +1617,43 @@
     },
     esc(str) {
       return this.escapeHtml(str);
+    },
+
+    /* ── Mobile Card-Table Auto Enhancer ─────────── */
+    enhanceMobileTables(root = document) {
+      if (!root || !root.querySelectorAll) return;
+      root.querySelectorAll('table.data-table').forEach(table => {
+        const headerCells = Array.from(table.querySelectorAll('thead th'));
+        const headers = headerCells.map(th => {
+          const span = th.querySelector('span');
+          const raw = span ? span.textContent : th.textContent;
+          return (raw || '').replace(/\s+/g, ' ').trim();
+        });
+
+        table.querySelectorAll('tbody tr').forEach(tr => {
+          const cells = Array.from(tr.children).filter(el => el.tagName === 'TD');
+          if (cells.length === 1 && cells[0].hasAttribute('colspan')) {
+            tr.classList.add('mobile-span-row');
+            return;
+          }
+          tr.classList.remove('mobile-span-row');
+
+          cells.forEach((td, idx) => {
+            const label = headers[idx] || '';
+            if (label && !td.hasAttribute('data-label')) {
+              td.setAttribute('data-label', label);
+            }
+            const lower = label.toLowerCase();
+            if (
+              lower === 'actions' ||
+              lower === 'action' ||
+              td.querySelector('.btn-view-invoice, .btn-edit-user, .btn-edit-exp, .btn-edit-ing')
+            ) {
+              td.classList.add('td-actions');
+            }
+          });
+        });
+      });
     }
   };
 

@@ -72,6 +72,17 @@
     },
 
     logout() {
+      const user = this.getCurrentUser();
+      if (user) {
+        try {
+          fetch(`${API_BASE}/api/auth/logout`, {
+            method: 'POST',
+            headers: this.getHeaders(),
+            keepalive: true,
+            body: JSON.stringify({ id: user.id, name: user.name, role: user.role })
+          }).catch(() => {});
+        } catch (e) {}
+      }
       localStorage.removeItem('pos_user');
       window.location.href = 'login.html';
     },

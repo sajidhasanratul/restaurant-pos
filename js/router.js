@@ -82,6 +82,8 @@
         const getRequiredPermission = (p) => {
           if (p === '/dashboard') return 'dashboard';
           if (p === '/new-order' || p.startsWith('/edit-order/')) return 'pos';
+          if (p === '/kitchen-display') return 'kitchen_display';
+          if (p === '/customer-display') return 'customer_display';
           if (p === '/sales-list') return 'sales_list';
           if (p === '/cash-drawer') return 'cash_drawer';
           if (p === '/products') return 'products';
@@ -99,6 +101,7 @@
           if (p === '/tables') return 'tables';
           if (p === '/report-settings') return 'report_settings';
           if (p === '/users') return 'users';
+          if (p === '/activity-log') return 'activity_log';
           return null;
         };
 
